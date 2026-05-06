@@ -30,6 +30,8 @@
 
 #include "dcache_stage.h"
 
+#include "dcache_3c.h"
+
 #include "globals/assert.h"
 #include "globals/global_defs.h"
 #include "globals/global_types.h"
@@ -106,6 +108,8 @@ void init_dcache_stage(uns8 proc_id, const char* name) {
 
   /* initialize the cache structure */
   init_cache(&dc->dcache, "DCACHE", DCACHE_SIZE, DCACHE_ASSOC, DCACHE_LINE_SIZE, sizeof(Dcache_Data), DCACHE_REPL);
+  dcache_3c_init(proc_id, DCACHE_SIZE, DCACHE_LINE_SIZE);
+
   reset_dcache_stage();
 
   dc->ports = (Ports*)malloc(sizeof(Ports) * DCACHE_BANKS);
@@ -268,6 +272,21 @@ void update_dcache_stage(Stage_Data* src_sd) {
     }
 
     op->oracle_info.dcmiss = FALSE;
+
+    if (!PERFECT_DCACHE && (op->inst_info->table_info.mem_type == MEM_LD ||
+                            op->inst_info->table_info.mem_type == MEM_ST)) {
+      Dcache_3C_Result _3c =
+          dcache_3c_classify_access(op->proc_id, line_addr, line ? TRUE : FALSE);
+      if (!op->off_path && !line) {
+        if (_3c == DCACHE_3C_COMPULSORY)
+          STAT_EVENT(op->proc_id, DCACHE_MISS_COMPULSORY);
+        else if (_3c == DCACHE_3C_CAPACITY)
+          STAT_EVENT(op->proc_id, DCACHE_MISS_CAPACITY);
+        else if (_3c == DCACHE_3C_CONFLICT)
+          STAT_EVENT(op->proc_id, DCACHE_MISS_CONFLICT);
+      }
+    }
+
     if (PERFECT_DCACHE) {
       if (!op->off_path) {
         STAT_EVENT(op->proc_id, DCACHE_HIT);
@@ -357,6 +376,15 @@ Flag dcache_fill_line(Mem_Req* req) {
 
   /* update cacheline fields and wake up dependent ops */
   dcache_fill_process_cacheline(req, data);
+
+  /* Skip fills that dcache_fill_get_cacheline diverts to dc_pref_cache. */
+  {
+    Flag is_off_path = USE_CONFIRMED_OFF ? req->off_path_confirmed : req->off_path;
+    Flag is_prefetch = (req->type == MRT_DPRF);
+    if (!DC_PREF_CACHE_ENABLE || (!is_off_path && !is_prefetch)) {
+      dcache_3c_record_fill(req->proc_id, req->addr);
+    }
+  }
 
   cycle_count = old_cycle_count;
   return SUCCESS;
