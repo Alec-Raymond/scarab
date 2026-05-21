@@ -125,6 +125,10 @@ void init_dcache_stage(uns8 proc_id, const char* name) {
     init_cache(&dc->pref_dcache, "DC_PREF_CACHE", DC_PREF_CACHE_SIZE, DC_PREF_CACHE_ASSOC, DCACHE_LINE_SIZE,
                sizeof(Dcache_Data), DCACHE_REPL);
 
+  if (VICTIM_CACHE_ENABLE && VICTIM_CACHE_SIZE > 0)
+    init_cache(&dc->victim_cache, "VICTIM_CACHE", VICTIM_CACHE_SIZE * DCACHE_LINE_SIZE, VICTIM_CACHE_SIZE,
+               DCACHE_LINE_SIZE, sizeof(Dcache_Data), REPL_TRUE_LRU);
+
   memset(dc->rand_wb_state, 0, NUM_ELEMENTS(dc->rand_wb_state));
 }
 
@@ -271,6 +275,59 @@ void update_dcache_stage(Stage_Data* src_sd) {
       line = dc_pref_cache_access(op);
     }
 
+    Flag vc_hit = FALSE;
+    if (VICTIM_CACHE_ENABLE && !line && !PERFECT_DCACHE &&
+        (op->inst_info->table_info.mem_type == MEM_LD || op->inst_info->table_info.mem_type == MEM_ST)) {
+      STAT_EVENT(op->proc_id, DCACHE_VICTIM_LOOKUP);
+      Addr vc_line_addr;
+      Dcache_Data* vc_line =
+          (Dcache_Data*)cache_access(&dc->victim_cache, op->oracle_info.va, &vc_line_addr, FALSE);
+      if (vc_line) {
+        Dcache_Data saved_vc_data = *vc_line;
+
+        Flag l1_repl_valid = FALSE;
+        Addr l1_repl_addr = 0;
+        Dcache_Data saved_l1_data;
+        Dcache_Data* l1_evicted = (Dcache_Data*)get_next_repl_line(
+            &dc->dcache, dc->proc_id, op->oracle_info.va, &l1_repl_addr, &l1_repl_valid);
+        if (l1_repl_valid)
+          saved_l1_data = *l1_evicted;
+
+        Addr inval_addr;
+        cache_invalidate(&dc->victim_cache, op->oracle_info.va, &inval_addr);
+
+        Addr l1_new_line_addr, l1_new_repl_addr;
+        Dcache_Data* l1_new = (Dcache_Data*)cache_insert(&dc->dcache, dc->proc_id, op->oracle_info.va,
+                                                         &l1_new_line_addr, &l1_new_repl_addr);
+        *l1_new = saved_vc_data;
+        line = l1_new;
+        line_addr = l1_new_line_addr;
+
+        if (l1_repl_valid) {
+          Flag vc_evict_valid = FALSE;
+          Addr vc_evict_addr = 0;
+          Dcache_Data* vc_evict_data = (Dcache_Data*)get_next_repl_line(
+              &dc->victim_cache, dc->proc_id, l1_repl_addr, &vc_evict_addr, &vc_evict_valid);
+          if (vc_evict_valid && vc_evict_data->dirty) {
+            uns evict_proc_id = get_proc_id_from_cmp_addr(vc_evict_addr);
+            if (new_mem_dc_wb_req(MRT_WB, evict_proc_id, vc_evict_addr, DCACHE_LINE_SIZE, 1, NULL, NULL, unique_count,
+                                  TRUE)) {
+              STAT_EVENT(dc->proc_id, DCACHE_WB_REQ_DIRTY);
+              STAT_EVENT(dc->proc_id, DCACHE_WB_REQ);
+            }
+          }
+          Addr vc_new_line_addr, vc_new_repl_addr;
+          Dcache_Data* vc_new = (Dcache_Data*)cache_insert(&dc->victim_cache, dc->proc_id, l1_repl_addr,
+                                                           &vc_new_line_addr, &vc_new_repl_addr);
+          *vc_new = saved_l1_data;
+        }
+
+        vc_hit = TRUE;
+        if (!op->off_path)
+          STAT_EVENT(op->proc_id, DCACHE_VICTIM_HIT);
+      }
+    }
+
     op->oracle_info.dcmiss = FALSE;
 
     if (!PERFECT_DCACHE && (op->inst_info->table_info.mem_type == MEM_LD ||
@@ -304,7 +361,11 @@ void update_dcache_stage(Stage_Data* src_sd) {
     }
 
     if (line) {
+      if (vc_hit)
+        cycle_count++;
       dcache_cacheline_hit(op, line_addr, line);
+      if (vc_hit)
+        cycle_count--;
       continue;
     }
     dcache_cacheline_miss(op, line_addr);
@@ -776,14 +837,40 @@ static inline Dcache_Data* dcache_fill_get_cacheline(Mem_Req* req) {
    */
   Flag repl_line_valid;
   data = (Dcache_Data*)get_next_repl_line(&dc->dcache, dc->proc_id, req->addr, &repl_line_addr, &repl_line_valid);
-  if (repl_line_valid && data->dirty) {
-    /* need to do a write-back */
-    uns repl_proc_id = get_proc_id_from_cmp_addr(repl_line_addr);
+
+  Dcache_Data vc_save_data;
+  Flag vc_save_valid = FALSE;
+  Addr vc_save_addr = 0;
+  if (VICTIM_CACHE_ENABLE && repl_line_valid) {
+    vc_save_data = *data;
+    vc_save_valid = TRUE;
+    vc_save_addr = repl_line_addr;
+  }
+
+  Flag need_wb = FALSE;
+  Addr wb_addr = 0;
+  uns wb_proc_id = 0;
+  if (repl_line_valid && data->dirty && !VICTIM_CACHE_ENABLE) {
+    need_wb = TRUE;
+    wb_addr = repl_line_addr;
+    wb_proc_id = get_proc_id_from_cmp_addr(repl_line_addr);
     DEBUG(dc->proc_id, "Scheduling writeback of addr:0x%s\n", hexstr64s(repl_line_addr));
     ASSERT(dc->proc_id, data->read_count[0] || data->read_count[1] || data->write_count[0] || data->write_count[1]);
     ASSERT(dc->proc_id, repl_line_addr || data->fetched_by_offpath || data->HW_prefetched);
+  } else if (vc_save_valid) {
+    Flag vc_evict_valid = FALSE;
+    Addr vc_evict_addr = 0;
+    Dcache_Data* vc_evict_data = (Dcache_Data*)get_next_repl_line(
+        &dc->victim_cache, dc->proc_id, vc_save_addr, &vc_evict_addr, &vc_evict_valid);
+    if (vc_evict_valid && vc_evict_data->dirty) {
+      need_wb = TRUE;
+      wb_addr = vc_evict_addr;
+      wb_proc_id = get_proc_id_from_cmp_addr(vc_evict_addr);
+    }
+  }
 
-    if (!new_mem_dc_wb_req(MRT_WB, repl_proc_id, repl_line_addr, DCACHE_LINE_SIZE, 1, NULL, NULL, unique_count, TRUE)) {
+  if (need_wb) {
+    if (!new_mem_dc_wb_req(MRT_WB, wb_proc_id, wb_addr, DCACHE_LINE_SIZE, 1, NULL, NULL, unique_count, TRUE)) {
       return NULL;
     }
     STAT_EVENT(dc->proc_id, DCACHE_WB_REQ_DIRTY);
@@ -797,6 +884,18 @@ static inline Dcache_Data* dcache_fill_get_cacheline(Mem_Req* req) {
         (req->op_count ? req->oldest_op_unique_num : -1));
 
   data = (Dcache_Data*)cache_insert(&dc->dcache, dc->proc_id, req->addr, &line_addr, &repl_line_addr);
+
+  if (vc_save_valid) {
+    Addr vc_check_addr;
+    Dcache_Data* existing = (Dcache_Data*)cache_access(&dc->victim_cache, vc_save_addr, &vc_check_addr, FALSE);
+    if (!existing) {
+      Addr vc_la, vc_ra;
+      Dcache_Data* vc_slot =
+          (Dcache_Data*)cache_insert(&dc->victim_cache, dc->proc_id, vc_save_addr, &vc_la, &vc_ra);
+      *vc_slot = vc_save_data;
+      STAT_EVENT(dc->proc_id, DCACHE_VICTIM_FILL);
+    }
+  }
   ASSERT(dc->proc_id, req->emitted_cycle);
   ASSERT(dc->proc_id, cycle_count >= req->emitted_cycle);
   ASSERT(dc->proc_id, ((int)req->mlc_hit + (int)req->l1_hit) < 2);
